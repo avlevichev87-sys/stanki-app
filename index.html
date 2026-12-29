@@ -43,6 +43,13 @@
   .part-tl { font-size: 12px; color: var(--hint); margin-top: 4px; }
   .part-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
   .part-actions .btn-secondary { margin: 0; padding: 6px 10px; font-size: 12.5px; }
+  .dl-badge { margin-top: 4px; }
+  .dl-overdue { color: #c62828; font-weight: 600; }
+  .dl-soon { color: #e65100; font-weight: 600; }
+  .dl-ok { color: var(--hint); }
+  .dl-chips { margin: 4px 0 10px; }
+  .dl-chip-overdue.active { background: #c62828; border-color: #c62828; color: #fff; }
+  .dl-chip-soon.active { background: #e65100; border-color: #e65100; color: #fff; }
   .queue-badge { background: #fff3cd; border: 1px solid #f0c36d; color: #7a5a00; border-radius: 10px; padding: 7px 10px; font-size: 12.5px; font-weight: 600; margin-bottom: 8px; cursor: pointer; }
   .toast { position: fixed; left: 16px; right: 16px; bottom: 20px; background: #323232; color: #fff; padding: 12px 14px; border-radius: 12px; font-size: 13.5px; z-index: 9999; box-shadow: 0 4px 14px rgba(0,0,0,.3); }
   .cust-chip { display: inline-block; background: #e8f1fb; color: #1b5fa8; border-radius: 14px; padding: 4px 10px; margin: 0 6px 6px 0; font-size: 12.5px; cursor: pointer; }
@@ -666,6 +673,7 @@
     state.permissions = data.permissions;
     if (b.equipment) { state.equipmentList = b.equipment; state.equipmentFreshAt = Date.now(); }
     if (b.customers) state.customers = b.customers;
+    if (b.config && b.config.deadlineWarnDays !== undefined && b.config.deadlineWarnDays !== null) state.deadlineWarnDays = Number(b.config.deadlineWarnDays);
     if ('openShift' in b) state.openShift = b.openShift || null;
     state.bootstrapped = !!b.equipment;
     if (!fromSnapshot && state.bootstrapped) saveSnapshot(b);
@@ -850,6 +858,17 @@
       ? list.filter(function (e) { return getResponsibles(e).indexOf(state.fullName) !== -1; })
       : list;
 
+    var dlOverdue = 0, dlSoon = 0;
+    dashboardSourceList.forEach(function (e) {
+      var s = deadlineInfo(e).state;
+      if (s === 'overdue') dlOverdue++; else if (s === 'today' || s === 'soon') dlSoon++;
+    });
+    var deadlineChipsHtml = (dlOverdue || dlSoon || equipmentFilterState.deadline)
+      ? '<div class="chips dl-chips">' +
+          '<span class="chip dl-chip dl-chip-overdue' + (equipmentFilterState.deadline === 'overdue' ? ' active' : '') + '" data-dl="overdue">🔴 Просрочено (' + dlOverdue + ')</span>' +
+          '<span class="chip dl-chip dl-chip-soon' + (equipmentFilterState.deadline === 'soon' ? ' active' : '') + '" data-dl="soon">⏰ Срок ≤ ' + warnDays() + ' дн. (' + dlSoon + ')</span>' +
+        '</div>'
+      : '';
     var dashTiles = [{ name: 'Все', color: '#495057', pastel: '#e9ecef' }].concat(visibleStatuses());
     var dashboardHtml = '<div class="status-dash">' + dashTiles.map(function (s) {
       var count = s.name === 'Все' ? dashboardSourceList.length : dashboardSourceList.filter(function (e) { return e['Статус'] === s.name; }).length;
@@ -862,7 +881,7 @@
     }).join('') + '</div>' +
     '<button class="mine-toggle' + (equipmentFilterState.mine ? ' active' : '') + '" id="mine-filter">' +
       (equipmentFilterState.mine ? '✅ Мои станки (включено)' : '👤 Мои станки') +
-    '</button>';
+    '</button>' + deadlineChipsHtml;
 
     content.innerHTML =
       dashboardHtml +
@@ -890,6 +909,12 @@
       equipmentFilterState.mine = !equipmentFilterState.mine;
       renderEquipmentHome();
     });
+    Array.prototype.forEach.call(document.querySelectorAll('.dl-chip'), function (ch) {
+      ch.addEventListener('click', function () {
+        equipmentFilterState.deadline = equipmentFilterState.deadline === ch.dataset.dl ? null : ch.dataset.dl;
+        renderEquipmentHome();
+      });
+    });
 
     renderFilteredEquipmentList();
     searchInput.focus();
@@ -906,6 +931,12 @@
     if (equipmentFilterState.mine) {
       filtered = filtered.filter(function (e) { return getResponsibles(e).indexOf(state.fullName) !== -1; });
     }
+    if (equipmentFilterState.deadline) {
+      filtered = filtered.filter(function (e) {
+        var s = deadlineInfo(e).state;
+        return equipmentFilterState.deadline === 'overdue' ? s === 'overdue' : (s === 'today' || s === 'soon');
+      });
+    }
     // Новые сверху, старые внизу (по дате добавления; если даты нет — по порядку строк в таблице)
     filtered = filtered.slice().sort(function (a, b) {
       var ta = parseFullDateTime(a['Дата добавления']), tb = parseFullDateTime(b['Дата добавления']);
@@ -913,8 +944,11 @@
       if (kb !== ka) return kb - ka;
       return (b._row || 0) - (a._row || 0);
     });
+    if (equipmentFilterState.deadline) { // при фильтре по сроку — самые срочные сверху
+      filtered = filtered.slice().sort(function (a, b) { return deadlineInfo(a).days - deadlineInfo(b).days; });
+    }
     // Порциями по 50 карточек: на сотнях станков список не должен тормозить. При смене поиска/фильтра счётчик сбрасывается.
-    var sig = [equipmentFilterState.query || '', equipmentFilterState.status || '', equipmentFilterState.mine ? 1 : 0].join('|');
+    var sig = [equipmentFilterState.query || '', equipmentFilterState.status || '', equipmentFilterState.mine ? 1 : 0, equipmentFilterState.deadline || ''].join('|');
     if (equipmentFilterState.sig !== sig) { equipmentFilterState.sig = sig; equipmentFilterState.limit = 50; }
     var limit = equipmentFilterState.limit || 50;
     var listEl = document.getElementById('eq-list');
@@ -928,6 +962,40 @@
     });
     var more = document.getElementById('eq-more');
     if (more) more.addEventListener('click', function () { equipmentFilterState.limit = limit + 50; renderFilteredEquipmentList(); });
+  }
+
+  // ---------- Сроки завершения работ ----------
+  // Срок хранится в карточке станка (колонка «Срок завершения работ»: её ведут отчёты, руководитель может править в таблице).
+  // Состояние считается по сегодняшней дате при каждой отрисовке — поэтому «просрочено» появляется само, даже без связи.
+  var DEADLINE_DONE = ['Выставлен Счет', 'Оплачен', 'Сдан']; // работы выполнены — по таким станкам срок не сигналим
+  function parseDeadlineDate(s) {
+    var str = String(s || '').trim();
+    var m = str.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})/);
+    if (m) return new Date(+m[3], +m[2] - 1, +m[1]);
+    m = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null;
+  }
+  function warnDays() { return state.deadlineWarnDays === undefined || state.deadlineWarnDays === null ? 2 : state.deadlineWarnDays; }
+  // → { state: 'overdue' | 'today' | 'soon' | 'ok' | 'none', days, date }
+  function deadlineInfo(e) {
+    var d = parseDeadlineDate(e['Срок завершения работ']);
+    if (!d || DEADLINE_DONE.indexOf(e['Статус'] || '') !== -1) return { state: 'none' };
+    var now = new Date();
+    var today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    var days = Math.round((d - today) / 86400000);
+    return { state: days < 0 ? 'overdue' : days === 0 ? 'today' : days <= warnDays() ? 'soon' : 'ok', days: days, date: String(e['Срок завершения работ']) };
+  }
+  function deadlineText(i) {
+    if (i.state === 'overdue') return 'Просрочено на ' + (-i.days) + ' ' + plural(-i.days, 'день', 'дня', 'дней');
+    if (i.state === 'today') return 'Срок — сегодня';
+    return 'Осталось ' + i.days + ' ' + plural(i.days, 'день', 'дня', 'дней');
+  }
+  function deadlineBadgeHtml(e) {
+    var i = deadlineInfo(e);
+    if (i.state === 'none') return '';
+    var cls = i.state === 'overdue' ? 'dl-overdue' : i.state === 'ok' ? 'dl-ok' : 'dl-soon';
+    var icon = i.state === 'overdue' ? '🔴' : i.state === 'ok' ? '📅' : '⏰';
+    return '<div class="eq-line dl-badge ' + cls + '">' + icon + ' Срок завершения: <b>' + escapeHtml(i.date) + '</b> — ' + deadlineText(i) + '</div>';
   }
 
   function renderEquipmentCard(e) {
@@ -945,6 +1013,7 @@
       '</div>' +
       '<div class="eq-line"><b>Инв №:</b> ' + escapeHtml(e['Инвентарный номер'] || '—') + '</div>' +
       '<div class="eq-line"><b>Ответственные:</b> ' + (responsibles.join(', ') || 'не назначен') + '</div>' +
+      deadlineBadgeHtml(e) +
       '<div class="eq-line eq-meta">Добавлено: ' + escapeHtml(e['Дата добавления'] || '—') + '</div>' +
     '</div>';
   }
@@ -1705,6 +1774,9 @@
         '<h2 style="margin-top:24px;">📅 Календарь загрузки</h2>' +
         '<div style="font-size:12px;color:var(--hint);margin-bottom:10px;">Сколько разных сотрудников было в смене в каждый день — для планирования.</div>' +
         '<div id="shift-calendar-container"><div class="loading">Загрузка...</div></div>' +
+        '<h2 style="margin-top:24px;">⏰ Сроки завершения работ</h2>' +
+        '<div style="font-size:12px;color:var(--hint);margin-bottom:10px;">Просроченные и ближайшие по сроку станки. Срок берётся из отчётов (поле «Ориентировочная дата завершения работ»); руководитель может править его в колонке «Срок завершения работ» в таблице.</div>' +
+        '<div id="deadlines-container"><div class="loading">Загрузка...</div></div>' +
         '<h2 style="margin-top:24px;">📈 Статусы станков</h2>' +
         '<div style="font-size:12px;color:var(--hint);margin-bottom:10px;">Как станки проходят путь от заявки до сдачи и где задерживаются. Считается по истории смен статуса.</div>' +
         '<div id="status-analytics-container"><div class="loading">Загрузка...</div></div>' +
@@ -1748,6 +1820,7 @@
       wireHomeButton();
       renderOpenShiftsMap();
       renderShiftCalendar();
+      renderDeadlinesBlock();
       renderStatusAnalytics();
       renderPartsAnalytics();
     }).catch(showError);
@@ -1843,6 +1916,29 @@
     var container = document.getElementById('parts-analytics-container');
     if (!container) return;
     call('getPartsAnalytics').then(function (d) { container.innerHTML = partsAnalyticsHtml(d); })
+      .catch(function (err) { container.innerHTML = '<div class="error">' + escapeHtml(err.message || err) + '</div>'; });
+  }
+
+  function deadlinesBlockHtml(list) {
+    var rows = (list || []).map(function (e) { return { e: e, i: deadlineInfo(e) }; })
+      .filter(function (x) { return x.i.state === 'overdue' || x.i.state === 'today' || x.i.state === 'soon'; })
+      .sort(function (a, b) { return a.i.days - b.i.days; });
+    if (!rows.length) return '<div class="empty">Просроченных и подходящих по сроку станков нет</div>';
+    var overdue = rows.filter(function (x) { return x.i.state === 'overdue'; }).length;
+    var html = '<div class="card"><div class="eq-line"><b>🔴 Просрочено:</b> ' + overdue + ' · <b>⏰ Срок ≤ ' + warnDays() + ' дн.:</b> ' + (rows.length - overdue) + '</div></div>';
+    html += '<div class="card">' + rows.slice(0, 20).map(function (x) {
+      var resp = getResponsibles(x.e);
+      return '<div class="eq-line">' + stationLinkHtml('Наш № ' + (x.e['Наш номер'] || x.e['ID станка']), x.e['ID станка']) + ' — ' + statusPillHtml(x.e['Статус']) +
+        ' <span class="' + (x.i.state === 'overdue' ? 'dl-overdue' : 'dl-soon') + '">' + deadlineText(x.i) + '</span> ' +
+        '<span style="color:var(--hint);font-size:12px;">(' + escapeHtml(x.i.date) + ', ' + (resp.length ? escapeHtml(resp.join(', ')) : 'без ответственного') + ')</span></div>';
+    }).join('') + (rows.length > 20 ? '<div class="eq-line" style="color:var(--hint);">…и ещё ' + (rows.length - 20) + '</div>' : '') + '</div>';
+    return html;
+  }
+
+  function renderDeadlinesBlock() {
+    var container = document.getElementById('deadlines-container');
+    if (!container) return;
+    getEquipmentCached(60000).then(function (list) { container.innerHTML = deadlinesBlockHtml(list); })
       .catch(function (err) { container.innerHTML = '<div class="error">' + escapeHtml(err.message || err) + '</div>'; });
   }
 
